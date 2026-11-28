@@ -1,0 +1,7 @@
+cryptography>=42.0
+numpy>=1.26
+opencv-python-headless>=4.8
+qrcode>=8.2
+imageio-ffmpeg>=0.5
+zxing-cpp>=2.2
+python-dotenv>=1.0

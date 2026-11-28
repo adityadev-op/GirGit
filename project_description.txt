@@ -1,0 +1,23 @@
+### GirGit — Hide in Plain Sight.
+
+GirGit is a local-first prototype for hiding and protecting private file bundles inside visual media.
+
+The application bundles selected local files, derives an encryption key from a passphrase, and encrypts the bundle with AES-GCM. It then encodes the encrypted data into repeated, high-error-correction QR frames and renders an MP4 video. A receiver can decode the QR frames and recover the original files only with the correct passphrase.
+
+GirGit now includes:
+
+- File-to-MP4 encoding and MP4-to-file recovery through `main.py`
+- Parallel QR rendering for supported machines
+- Optional direct image/video steganography through `media_steganography.py`
+- Text framing and AES-256-GCM encryption utilities in `Encryption.py`
+- Benchmarks for bundling, QR generation, frame assembly, encoding, and roundtrip recovery
+- Environment checks for FFmpeg and available GPU encoders
+- Safe archive validation and SHA-256 manifest verification
+
+The prototype accepts up to 1 GiB of combined input, with a maximum of 50 files per bundle. Output size and duration grow substantially with the encoded data. QR frames use redundancy and error correction, but video platforms may resize or recompress the result. Recovery from a transcoded copy should always be tested before use.
+
+Sensitive configuration, including the encryption gate password and default recovered-file directory, belongs in a local `.env` file. Copy `.env.example` to `.env`, set `GIRGIT_ENCRYPTION_PASSWORD`, and optionally set `GIRGIT_DECRYPTED_DIRECTORY`. Never commit `.env`.
+
+By combining **cryptography and machine-readable visual frames**, GirGit aims to make confidential file sharing discreet while keeping processing local.
+
+**Our vision:** Make confidential communication possible without making it look confidential.
