@@ -90,6 +90,8 @@ The current prototype allows at most 50 files and 1 GiB of combined source data 
 
 ## Development checks
 
+See [VEIL_PROJECT_REPORT.md](VEIL_PROJECT_REPORT.md) for the complete system, benchmark, performance, conversion, security, and limitation report.
+
 Check FFmpeg and encoder availability:
 
 ```bash

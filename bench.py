@@ -2,22 +2,44 @@ from __future__ import annotations
 
 import argparse
 import cProfile
-import hashlib
+import json
 import os
 import pstats
+import subprocess
+import sys
 import tempfile
 import time
+import tracemalloc
 from pathlib import Path
+from typing import Any
+
+import cv2
+import cryptography
+import numpy
+import psutil
+import qrcode
+import zxingcpp
 
 import file_video
+from tests.degrade import degraded_roundtrip
 
 PROFILE_SAMPLE_BLOCKS = 12
 
 
-def _timed(function, *args):
-    started = time.perf_counter()
-    result = function(*args)
-    return result, time.perf_counter() - started
+class StageTimer:
+    """Measure a named wall-clock stage."""
+
+    def __init__(self, timings: dict[str, float], name: str) -> None:
+        self.timings = timings
+        self.name = name
+        self.started = 0.0
+
+    def __enter__(self) -> "StageTimer":
+        self.started = time.perf_counter()
+        return self
+
+    def __exit__(self, exc_type, exc, traceback) -> None:
+        self.timings[self.name] = time.perf_counter() - self.started
 
 
 def _realistic_data(size: int) -> bytes:
@@ -27,26 +49,6 @@ def _realistic_data(size: int) -> bytes:
         b'"Review the document and preserve the original file integrity."}\n'
     )
     return (record * (size // len(record) + 1))[:size]
-
-
-def _chunks(data: bytes) -> list[bytes]:
-    size = file_video.CHUNK_SIZE
-    return [data[offset:offset + size] for offset in range(0, len(data), size)]
-
-
-def _packets(chunks: list[bytes]) -> list[bytes]:
-    stream_id = os.urandom(8)
-    return [
-        file_video.FRAME_HEADER.pack(
-            file_video.FRAME_MAGIC,
-            stream_id,
-            index,
-            len(chunks),
-            hashlib.sha256(chunk).digest()[:16],
-        )
-        + chunk
-        for index, chunk in enumerate(chunks)
-    ]
 
 
 def _parse_size(value: str) -> int:
@@ -59,159 +61,212 @@ def _parse_size(value: str) -> int:
             break
     size = int(normalized) * multiplier
     if size <= 0:
-        raise ValueError("Test size must be a positive number of bytes.")
+        raise ValueError("Test size must be positive.")
     return size
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description="Profile GirGit encoding stages.")
-    parser.add_argument(
-        "--test-size",
-        default="500KB",
-        help="Input size in bytes or with KB/MB suffix (default: 500KB).",
+def _git_commit() -> str:
+    result = subprocess.run(
+        ["git", "rev-parse", "HEAD"],
+        capture_output=True,
+        text=True,
+        check=False,
     )
-    parser.add_argument(
-        "--stress",
-        action="store_true",
-        help="Run the 5 MiB incompressible-data stress case.",
-    )
-    args = parser.parse_args()
-    size = 5 * 1024 * 1024 if args.stress else _parse_size(args.test_size)
-    data = os.urandom(size) if args.stress else _realistic_data(size)
+    return result.stdout.strip() if result.returncode == 0 else "unknown"
 
-    with tempfile.TemporaryDirectory(prefix="girgit-benchmark-") as directory:
-        root = Path(directory)
-        input_path = root / "benchmark.bin"
-        input_path.write_bytes(data)
-        archive, compress_seconds = _timed(
-            file_video._bundle_files,
-            [str(input_path)],
-        )
-        encrypted, encrypt_seconds = _timed(
-            file_video._encrypt_bundle,
+
+def _versions() -> dict[str, str]:
+    binary, encoder = ("unknown", "unknown")
+    try:
+        binary, encoder = file_video._resolve_ffmpeg_encoder()
+    except RuntimeError:
+        pass
+    return {
+        "python": sys.version.split()[0],
+        "numpy": numpy.__version__,
+        "opencv": cv2.__version__,
+        "cryptography": cryptography.__version__,
+        "zxingcpp": getattr(zxingcpp, "__version__", "available"),
+        "ffmpeg": binary,
+        "encoder": encoder,
+    }
+
+
+def _peak_rss_mb() -> float:
+    return psutil.Process().memory_info().rss / (1024 * 1024)
+
+
+def _cpu_percent() -> float:
+    return psutil.Process().cpu_percent(interval=None)
+
+
+def run_tier(size: int, random: bool, output_dir: Path) -> dict[str, Any]:
+    timings: dict[str, float] = {}
+    process = psutil.Process()
+    tracemalloc.start()
+    started_total = time.perf_counter()
+
+    input_path = output_dir / "benchmark.bin"
+    input_path.write_bytes(os.urandom(size) if random else _realistic_data(size))
+
+    with StageTimer(timings, "bundle"):
+        archive = file_video._bundle_files([str(input_path)])
+    with StageTimer(timings, "encrypt"):
+        encrypted = file_video._encrypt_bundle(
             archive,
             "benchmark-only-password",
         )
-        chunks, chunk_seconds = _timed(_chunks, encrypted)
-        packets = _packets(chunks)
-        sample_count = min(len(packets), PROFILE_SAMPLE_BLOCKS)
-        sample_packets = packets[:sample_count]
+    with StageTimer(timings, "split"):
+        chunks = [
+            encrypted[offset:offset + file_video.CHUNK_SIZE]
+            for offset in range(0, len(encrypted), file_video.CHUNK_SIZE)
+        ]
 
-        profile = cProfile.Profile()
-        started = time.perf_counter()
+    profile = cProfile.Profile()
+    with StageTimer(timings, "qr_generation_sample"):
         profile.enable()
-        sample_matrices = [
+        stream_id = os.urandom(8)
+        sample_packets = []
+        for index, chunk in enumerate(chunks[:PROFILE_SAMPLE_BLOCKS]):
+            packet = file_video.FRAME_HEADER.pack(
+                file_video.FRAME_MAGIC,
+                stream_id,
+                index,
+                len(chunks),
+                __import__("hashlib").sha256(chunk).digest()[:16],
+            ) + chunk
+            sample_packets.append(packet)
+            file_video._make_qr_matrices(packet)
+        profile.disable()
+
+    with StageTimer(timings, "frame_assembly"):
+        matrices = [
             file_video._make_qr_matrices(packet)
             for packet in sample_packets
         ]
-        profile.disable()
-        matrix_seconds = time.perf_counter() - started
-        matrix_estimate = matrix_seconds * len(packets) / max(sample_count, 1)
-
-        started = time.perf_counter()
-        sample_frames = [
+        frames = [
             file_video._make_qr_frame(
-                sample_matrices[offset:offset + file_video.QR_TILE_COUNT]
+                matrices[offset:offset + file_video.QR_TILE_COUNT]
             )
-            for offset in range(0, len(sample_matrices), file_video.QR_TILE_COUNT)
+            for offset in range(0, len(matrices), file_video.QR_TILE_COUNT)
         ]
-        assembly_seconds = time.perf_counter() - started
-        assembly_estimate = (
-            assembly_seconds * len(packets) / max(sample_count, 1)
+
+    output_frames = (
+        (len(chunks) + file_video.QR_TILE_COUNT - 1)
+        // file_video.QR_TILE_COUNT
+        * file_video.FRAME_REPEAT_COUNT
+    )
+
+    video_path = output_dir / ("stress.mp4" if random else "benchmark.mp4")
+    with StageTimer(timings, "encode_total"):
+        file_video._write_video(
+            encrypted,
+            video_path,
+            parallel_rendering=True,
         )
 
-        frame_count = (
-            (len(chunks) + file_video.QR_TILE_COUNT - 1)
-            // file_video.QR_TILE_COUNT
-            * file_video.FRAME_REPEAT_COUNT
-        )
-        isolated_write_seconds = 0.0
-        if frame_count and sample_frames:
-            frame_bytes = sample_frames[0].tobytes()
-            started = time.perf_counter()
-            file_video._write_raw_frames(
-                (frame_bytes for _ in range(frame_count)),
-                root / "write-only.mp4",
-                frame_count,
-            )
-            isolated_write_seconds = time.perf_counter() - started
-
-        encrypted_path = root / "benchmark.mp4"
-        started = time.perf_counter()
-        file_video._write_video(encrypted, encrypted_path, parallel_rendering=True)
-        end_to_end_render_seconds = time.perf_counter() - started
-
-        started = time.perf_counter()
-        recovered_encrypted = file_video._extract_encrypted_video(str(encrypted_path))
+    with StageTimer(timings, "decode_video_read"):
+        recovered = file_video._extract_encrypted_video(str(video_path))
+    with StageTimer(timings, "decrypt"):
         recovered_archive = file_video._decrypt_bundle(
-            recovered_encrypted,
+            recovered,
             "benchmark-only-password",
         )
+    with StageTimer(timings, "extract_validate"):
         recovered_files, _ = file_video._validate_archive(recovered_archive)
-        roundtrip_seconds = time.perf_counter() - started
-        if recovered_archive != archive:
-            raise AssertionError("Encode/decode benchmark roundtrip changed the bytes.")
-        if recovered_files != [(input_path.name, data)]:
-            raise AssertionError("Recovered benchmark file differs from its input.")
 
-        output_frames = frame_count
-        print(
-            f"Input: {size:,} bytes "
-            f"({'random stress' if args.stress else 'repeated text fixture'})"
-        )
-        print(f"Compressed archive: {len(archive):,} bytes")
-        print(f"Encrypted payload: {len(encrypted):,} bytes")
-        print(f"QR data blocks: {len(chunks):,}")
-        print(f"Video frames: {output_frames:,}")
-        print(f"Video duration: {output_frames / file_video.FRAME_RATE:.2f}s")
-        print("\nStage timings:")
-        print(f"  Bundle/compress:         {compress_seconds:.3f}s")
-        print(f"  Encrypt:                 {encrypt_seconds:.3f}s")
-        print(f"  Chunk:                   {chunk_seconds:.3f}s")
-        print(
-            f"  QR matrix generation:   {matrix_seconds:.3f}s / {sample_count} "
-            f"blocks (~{matrix_estimate:.3f}s full-run estimate)"
-        )
-        print(
-            f"  Frame scale/assembly:    {assembly_seconds:.3f}s / "
-            f"{len(sample_frames)} frames (~{assembly_estimate:.3f}s estimate)"
-        )
-        print(
-            f"  Video write/encode only: {isolated_write_seconds:.3f}s / "
-            f"{output_frames} frames"
-        )
-        print(f"  Full encode:             {end_to_end_render_seconds:.3f}s")
-        print(f"  Decode + roundtrip:      {roundtrip_seconds:.3f}s")
-        print(f"  Output video size:       {encrypted_path.stat().st_size:,} bytes")
-        print("  Exact byte roundtrip:    PASS")
-        print("\nBefore/after timing table (pre-change MP4V baseline):")
-        print("| Stage | Before | After |")
-        print("|---|---:|---:|")
-        if args.stress:
-            print(
-                f"| Full 5 MiB render | 242s | "
-                f"{end_to_end_render_seconds:.3f}s |"
-            )
-            print(
-                f"| Video output size | 9.06 GB | "
-                f"{encrypted_path.stat().st_size / (1024 ** 2):.1f} MiB |"
-            )
-        else:
-            print(
-                f"| Full 500 KB render | not measured | "
-                f"{end_to_end_render_seconds:.3f}s |"
-            )
-        print(
-            f"| Video-only write ({output_frames} frames) | not isolated | "
-            f"{isolated_write_seconds:.3f}s |"
-        )
-        print(
-            f"| QR matrix generation | ~22 ms/block measured | "
-            f"{matrix_seconds / max(sample_count, 1) * 1000:.1f} ms/block |"
-        )
+    if recovered_archive != archive:
+        raise AssertionError("Roundtrip archive changed.")
+    if (
+        len(recovered_files) != 1
+        or recovered_files[0][0] != input_path.name
+        or recovered_files[0][1] != input_path.read_bytes()
+    ):
+        raise AssertionError("Roundtrip file bytes changed.")
 
-        print("\ncProfile top 10 for sampled QR matrix generation:")
-        pstats.Stats(profile).strip_dirs().sort_stats("cumulative").print_stats(10)
+    degraded = degraded_roundtrip(video_path)
+    timings["total"] = time.perf_counter() - started_total
+    current, python_peak = tracemalloc.get_traced_memory()
+    tracemalloc.stop()
+
+    profile_text = pstats.Stats(profile).strip_dirs().sort_stats("cumulative")
+    profile_text.print_stats(10)
+
+    return {
+        "tier": "5MiB-stress" if size == 5 * 1024 * 1024 else f"{size}-bytes",
+        "source_bytes": size,
+        "archive_bytes": len(archive),
+        "encrypted_bytes": len(encrypted),
+        "blocks": len(chunks),
+        "unique_frames": (
+            (len(chunks) + file_video.QR_TILE_COUNT - 1)
+            // file_video.QR_TILE_COUNT
+        ),
+        "output_frames": output_frames,
+        "video_duration_seconds": output_frames / file_video.FRAME_RATE,
+        "mp4_bytes": video_path.stat().st_size,
+        "expansion_ratio": video_path.stat().st_size / size,
+        "source_mb_per_second": (size / (1024 * 1024)) / timings["encode_total"],
+        "decode_mb_per_second": (
+            size / (1024 * 1024)
+        ) / sum(
+            timings[name]
+            for name in (
+                "decode_video_read",
+                "decrypt",
+                "extract_validate",
+            )
+        ),
+        "stages_seconds": timings,
+        "degraded_roundtrip": degraded,
+        "peak_rss_mb": process.memory_info().rss / (1024 * 1024),
+        "peak_rss_delta_mb": max(
+            0.0,
+            _peak_rss_mb() - psutil.Process().memory_info().rss / (1024 * 1024),
+        ),
+        "python_traced_peak_bytes": python_peak,
+        "cpu_percent": _cpu_percent(),
+        "environment": _versions(),
+        "git_commit": _git_commit(),
+    }
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Benchmark GirGit / VEIL.")
+    parser.add_argument("--test-size", default="500KB")
+    parser.add_argument("--stress", action="store_true")
+    parser.add_argument("--tier50", action="store_true")
+    parser.add_argument("--json", action="store_true")
+    args = parser.parse_args()
+
+    sizes = []
+    random_flags = []
+    if args.stress:
+        sizes.append(5 * 1024 * 1024)
+        random_flags.append(True)
+    elif args.tier50:
+        sizes.append(50 * 1024 * 1024)
+        random_flags.append(True)
+    else:
+        sizes.append(_parse_size(args.test_size))
+        random_flags.append(False)
+
+    bench_root = Path(".bench_tmp")
+    bench_root.mkdir(parents=True, exist_ok=True)
+    results = []
+    with tempfile.TemporaryDirectory(dir=bench_root) as directory:
+        root = Path(directory)
+        for size, random in zip(sizes, random_flags):
+            results.append(run_tier(size, random, root))
+
+    output = results[0] if len(results) == 1 else {"tiers": results}
+    if args.json:
+        result_dir = Path("bench_results")
+        result_dir.mkdir(parents=True, exist_ok=True)
+        path = result_dir / ("baseline.json" if not output.get("tier") else f"{output['tier']}.json")
+        path.write_text(json.dumps(output, indent=2), encoding="utf-8")
+        print(path)
+    print(json.dumps(output, indent=2))
 
 
 if __name__ == "__main__":
